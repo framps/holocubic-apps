@@ -759,6 +759,24 @@ local function app_list_signature(list)
   return table.concat(ids, "\n")
 end
 
+-- Local customization: list apps alphabetically by their displayed (localized) name.
+local SORT_FOLD = { ["Ä"]="a", ["ä"]="a", ["Ö"]="o", ["ö"]="o", ["Ü"]="u", ["ü"]="u", ["ß"]="ss" }
+
+local function sort_key(item)
+  local name = localized_app_name(item):gsub("\195[\128-\191]", SORT_FOLD)
+  return name:lower()
+end
+
+local function sort_apps(apps)
+  local keys = {}
+  for _, item in ipairs(apps) do keys[item] = sort_key(item) end
+  table.sort(apps, function(a, b)
+    if keys[a] ~= keys[b] then return keys[a] < keys[b] end
+    return text_or(a.id, "") < text_or(b.id, "")
+  end)
+  return apps
+end
+
 local function load_apps(list)
   STATE.icon_sizes = {}
   list = type(list) == "table" and list or (app.list() or {})
@@ -769,7 +787,7 @@ local function load_apps(list)
       visible[#visible + 1] = item
     end
   end
-  STATE.apps = visible
+  STATE.apps = sort_apps(visible)
   clamp_index()
   render_initial()
   show_initial_labels()

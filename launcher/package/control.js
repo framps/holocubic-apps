@@ -117,7 +117,7 @@
     if(!state.system){return}
     var installed=Array.isArray(state.system.installed_apps)?state.system.installed_apps:[];
     loadInstalledAppMetadata(installed).catch(function(){});
-    var apps=installed.filter(function(item){return String(item.kind||"app").toLowerCase()!=="service"&&item.id!=="launcher"});
+    var apps=installed.filter(function(item){return String(item.kind||"app").toLowerCase()!=="service"&&item.id!=="launcher"}); /* Local customization: alphabetical */ apps.sort(function(a,b){return String(localizedName(a)).localeCompare(String(localizedName(b)),state.language,{numeric:true,sensitivity:"base"})||String(a.id).localeCompare(String(b.id))});
     var services=installed.filter(function(item){return String(item.kind||"").toLowerCase()==="service"});
     var current=state.system.current_app||null;
     var currentId=String(current&&current.id||"");
