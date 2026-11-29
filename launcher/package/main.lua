@@ -1,3 +1,4 @@
+-- [HoloCubic platform](https://clocteck.com/pages/holocubic) | [ClocTeck website](https://clocteck.com/)
 
 local SCREEN_W = 320
 local SCREEN_H = 240
@@ -111,7 +112,7 @@ local function copy_file(src, dst)
   local ok, data = pcall(function() return file.getcontents(src) end)
   if not ok or type(data) ~= "string" then return false end
   local wrote, result = pcall(function() return file.putcontents(dst, data) end)
-  return wrote and result ~= false
+  return wrote and result == true
 end
 
 local function ensure_display_schedule_service()
@@ -161,6 +162,38 @@ if TIMEZONE == "" then TIMEZONE = "CST-8" end
 local AP_PREFERRED_ENABLED = setting_bool(SETTINGS.ap_enabled, true)
 local AUTOSTART_ENABLED = setting_bool(SETTINGS.autostart_enabled, true)
 local AUTOSTART_APP_ID = tostring(SETTINGS.autostart_app_id or DEFAULT_AUTOSTART_APP_ID)
+
+local function restore_saved_brightness()
+  local value = tonumber(SETTINGS.brightness)
+  if not value or value ~= value then return end
+  local running = rawget(_G, "DISPLAY_SCHEDULE_SERVICE")
+  if type(running) == "table" and running.scheduled_sleeping then return end
+  value = math.max(1, math.min(100, math.floor(value)))
+  -- Old firmware rejects even loopback HTTP before Wi-Fi is connected.
+  -- Restore the physical backlight first without depending on the network.
+  local applied = false
+  if sys and type(sys.setbrightness) == "function" then
+    local ok, result = pcall(sys.setbrightness, value)
+    applied = ok and result == true
+  end
+  if not http or type(http.post) ~= "function" then
+    if not applied then print("[launcher] could not restore saved brightness") end
+    return
+  end
+  -- Best-effort sync of the firmware's wake brightness. Finish before
+  -- autostart/service startup so a late retry cannot wake a scheduled sleep.
+  for attempt = 1, 3 do
+    local ok, code = pcall(function()
+      return http.post("http://127.0.0.1/display/api/settings?brightness=" .. value, {
+        timeout = 500, bufsz = 256, max_redirects = 0,
+      }, "")
+    end)
+    code = tonumber(code)
+    if ok and code and code >= 200 and code < 300 then return end
+  end
+  print(applied and "[launcher] brightness restored; wake brightness sync unavailable"
+    or "[launcher] could not restore saved brightness")
+end
 
 local UI_TEXT = {
   ["zh-CN"] = { no_apps = "暂无应用" },
@@ -955,6 +988,7 @@ start_app_list_watch()
 apply_timezone()
 sync_ntp_once()
 start_ap_policy()
+restore_saved_brightness()
 schedule_autostart()
 
 key.on(key.LEFT, function(evt_type, ts_ms)
