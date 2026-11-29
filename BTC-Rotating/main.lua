@@ -3,17 +3,17 @@ if previous and previous.stop then
   pcall(function() previous.stop("reload") end)
 end
 
-local APP_DIR = "/sd/apps/btc"
+local APP_DIR = "/sd/apps/btcrotating"
 local function load_module(name) return dofile(APP_DIR .. "/" .. name .. ".lua") end
 
 local Storage = load_module("storage")
 local Catalog = load_module("catalog")
 local Backend = load_module("backend")
 local app_obj = {
-  VERSION = "3.5.4",
-  APP_ID = "btc",
+  VERSION = "1.0.0",
+  APP_ID = "btcrotating",
   APP_DIR = APP_DIR,
-  route_base = (app and app.route_base and app.route_base()) or "/btc",
+  route_base = (app and app.route_base and app.route_base()) or "/btcrotating",
   stopping = false,
 }
 
