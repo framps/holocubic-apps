@@ -113,10 +113,10 @@ local ASSET_NAMES = {
 
 I18n.language = read_language()
 I18n.font_path = ({
-  de = "/sd/apps/btc/font/btc_ui_de_12.bin",
-  ["zh-CN"] = "/sd/apps/btc/font/btc_ui_zh_cn_12.bin",
-  ja = "/sd/apps/btc/font/btc_ui_ja_12.bin",
-  ["zh-TW"] = "/sd/apps/btc/font/btc_ui_zh_tw_12.bin",
+  de = "/sd/apps/btcrotating/font/btc_ui_de_12.bin",
+  ["zh-CN"] = "/sd/apps/btcrotating/font/btc_ui_zh_cn_12.bin",
+  ja = "/sd/apps/btcrotating/font/btc_ui_ja_12.bin",
+  ["zh-TW"] = "/sd/apps/btcrotating/font/btc_ui_zh_tw_12.bin",
 })[I18n.language]
 
 function I18n:t(key)
