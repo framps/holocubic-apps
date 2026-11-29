@@ -1,3 +1,8 @@
+# Updates by framp in this fork
+
+An additional rotating ticker app was added which rotates any number of stocks. In addition the stocks to rotate can be selected by ISIN, WKN,ticker and name.
+The whole code is a duplicate of the original ticker app updated with help of Claude. The same ticker icon is used but with a blue background and German was added as a supported language. Enjoy.
+
 # General App Development Reference
 
 发布应用前请逐项核对 [App 发布检查清单](README_APP_RELEASE.md)：手柄、作者、图标、名称、资源路径、info.html、多语言及云端实际返回。
