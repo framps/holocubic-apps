@@ -1,9 +1,9 @@
-name = Ticker Rotation
+name = Rotation Ticker
 name_zh = 行情看板轮播
 name_zh_cn = 行情看板轮播
 name_zh_tw = 行情看板輪播
 name_zh_hant = 行情看板輪播
-name_en = Ticker Rotation
+name_en = Rotation Ticker
 name_ja = マーケット ローテーション
 kind = app
 category = tool

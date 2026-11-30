@@ -2,7 +2,7 @@
 
 #### Updates by framp in this fork
 
-An additional rotating ticker app was added in `BTC-Rotating` directory which rotates any number of stocks. In addition the stocks to rotate can be selected by ISIN, WKN,ticker and name.
+An additional rotation ticker app was added in `BTC-Rotating` directory which rotates any number of stocks. In addition the stocks to rotate can be selected by ISIN, WKN,ticker and name.
 The whole code is a duplicate of the original ticker app updated with help of Claude. The same ticker icon is used but with a blue background and German was added as a supported language. 
 
 Enjoy :-)
