@@ -17,5 +17,5 @@ description_zh_hant = 支援港股等多市場行情、SD 目錄搜尋與設定�
 description_en = Searchable multi-market quotes with SD directories and saved settings. Multiple quotes rotate on screen and can be added by ISIN/WKN/ticker or name
 description_ja = 香港株などの相場、SDカードの銘柄検索、設定の保存に対応。複数の相場を順番に表示し、ISIN/WKN/ティッカーや名前で追加できます
 version = 1.0.0
-name_de = Börsenticker Rotation
+name_de = Rotationsbörsenticker
 description_de = Kurse verschiedener Märkte, lokale Verzeichnisse und gespeicherte Einstellungen. Mehrere Kurse werden rotierend angezeigt und können per ISIN/WKN/Ticker und Name hinzugefügt werden.
