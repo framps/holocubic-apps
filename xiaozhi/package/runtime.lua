@@ -359,9 +359,9 @@ function M.new(cfg, load_module)
         local code = data and data.code or ""
         self.ui:set_emotion("thinking")
         if code ~= "" then
-          self.ui:set_status(T("验证码 ") .. code)
-          self.ui:set_chat_message("system", T("后台添加设备输入验证码 ") .. code)
-          self.ui:show_notification(T("验证码 ") .. code, 2500)
+          self.ui:set_status(T("配对码：") .. code)
+          self.ui:set_chat_message("system", T("配对码：") .. code .. "\n" .. data.message)
+          self.ui:show_notification(T("配对码：") .. code, 2500)
         else
           self.ui:set_status(T("等待绑定"))
           self.ui:set_chat_message("system", data and data.message or T("等待后台设备绑定"))
@@ -369,7 +369,7 @@ function M.new(cfg, load_module)
       elseif event == "pending" then
         local code = data and data.code or ""
         if code ~= "" then
-          self.ui:set_status(T("验证码 ") .. code)
+          self.ui:set_status(T("配对码：") .. code)
         else
           self.ui:set_status(T("等待绑定"))
         end
@@ -644,8 +644,8 @@ function M.new(cfg, load_module)
     local dir = kind == "float" and "/sd/apps/xiaozhi-service/ui" or ((cfg.APP_DIR or "/sd/apps/xiaozhi") .. "/ui")
     local seen, styles = {}, {}
     local function add(name)
-      name = clean_name(name)
-      if kind ~= "float" and (name == "driver" or name == "headless") then return end
+      name = Ui.style_name(name)
+      if kind == "app" and name == "headless" then return end
       if name and not seen[name] and path_exists(dir .. "/" .. name .. ".lua") then
         seen[name] = true
         styles[#styles + 1] = name
@@ -680,7 +680,7 @@ function M.new(cfg, load_module)
   end
 
   local function ui_style_exists(kind, name)
-    name = clean_name(name)
+    name = Ui.style_name(name)
     if not name then return false end
     local dir = kind == "float" and "/sd/apps/xiaozhi-service/ui" or ((cfg.APP_DIR or "/sd/apps/xiaozhi") .. "/ui")
     return path_exists(dir .. "/" .. name .. ".lua")

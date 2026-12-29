@@ -146,14 +146,15 @@ end
 
 local function start_display_schedule_service()
   if not app or not app.start_service then return end
-  local updated = ensure_display_schedule_service()
-  local running = rawget(_G, "DISPLAY_SCHEDULE_SERVICE")
-  if not updated
-      and type(running) == "table"
-      and not version_lt(tostring(running.VERSION or ""), DISPLAY_SCHEDULE_BUNDLE_VERSION)
-      and tostring(running.BUILD or "") == DISPLAY_SCHEDULE_BUNDLE_BUILD then
-    return
+  -- Each service has its own Lua state. Launcher cannot see its globals.
+  for _, service in ipairs(app.services()) do
+    if service.id == DISPLAY_SCHEDULE_SERVICE_ID and service.running
+        and not version_lt(service.version, DISPLAY_SCHEDULE_BUNDLE_VERSION)
+        and read_info_value(DISPLAY_SCHEDULE_APP_DIR .. "/app.info", "build") == DISPLAY_SCHEDULE_BUNDLE_BUILD then
+      return
+    end
   end
+  ensure_display_schedule_service()
   pcall(function() app.start_service(DISPLAY_SCHEDULE_SERVICE_ID) end)
 end
 
@@ -258,33 +259,6 @@ local function text_or(value, fallback)
   return tostring(value)
 end
 
-local APP_NAMES = {
-  launcher = { ["zh-CN"]="启动器", en="Launcher", ja="ランチャー", ["zh-TW"]="啟動器" },
-  ["2048"] = { ["zh-CN"]="2048", en="2048", ja="2048", ["zh-TW"]="2048" },
-  BTC = { ["zh-CN"]="股票", en="Ticker", ja="相場", ["zh-TW"]="股票" },
-  ConwayLife = { ["zh-CN"]="生命游戏", en="Conway's Life", ja="ライフゲーム", ["zh-TW"]="生命遊戲" },
-  devtools = { ["zh-CN"]="开发工具", en="DevTools", ja="開発ツール", ["zh-TW"]="開發工具" },
-  Spectrum = { ["zh-CN"]="频谱时钟", en="Spectrum", ja="スペクトラム", ["zh-TW"]="頻譜時鐘" },
-  ["time-calendar-weather-memo"] = { ["zh-CN"]="记事本", en="Assistant", ja="アシスタント", ["zh-TW"]="記事本" },
-  photos = { ["zh-CN"]="相册", en="Photos", ja="写真", ["zh-TW"]="相簿" },
-  wifi_guide = { ["zh-CN"]="配网指南", en="WiFi Setup", ja="WiFi 設定", ["zh-TW"]="配網指南" },
-  videos = { ["zh-CN"]="动图播放器", en="GIF Player", ja="GIF プレーヤー", ["zh-TW"]="動圖播放器" },
-  NixieClock = { ["zh-CN"]="全息时钟", en="Holo Clock", ja="ホロ時計", ["zh-TW"]="全息時鐘" },
-  settings = { ["zh-CN"]="设置", en="Settings", ja="設定", ["zh-TW"]="設定" },
-  mp3_player = { ["zh-CN"]="音乐", en="Music", ja="音楽", ["zh-TW"]="音樂" },
-  MatrixRain = { ["zh-CN"]="代码雨", en="Matrix Rain", ja="マトリックスレイン", ["zh-TW"]="程式碼雨" },
-  holopet = { ["zh-CN"]="Clawd 监控", en="Clawd Monitor", ja="Clawd モニター", ["zh-TW"]="Clawd 監控" },
-  devrun = { ["zh-CN"]="文件管理器", en="DevRun", ja="開発実行", ["zh-TW"]="檔案管理器" },
-  weather = { ["zh-CN"]="天气", en="Weather", ja="天気", ["zh-TW"]="天氣" },
-  holo_pc_monitor = { ["zh-CN"]="全息PC监控", en="PC Monitor", ja="PC モニター", ["zh-TW"]="全息PC監控" },
-  ["holo-retro-go"] = { ["zh-CN"]="复古游戏", en="Retro-Go", ja="レトロゲーム", ["zh-TW"]="復古遊戲" },
-  FluidPendant = { ["zh-CN"]="流体时钟", en="Fluid Pendant", ja="流体ペンダント", ["zh-TW"]="流體時鐘" },
-  aida_monitor = { ["zh-CN"]="AIDA64 监控", en="AIDA64 Monitor", ja="AIDA64 モニター", ["zh-TW"]="AIDA64 監控" },
-  xiaozhi = { ["zh-CN"]="小智", en="Xiaozhi", ja="Xiaozhi", ["zh-TW"]="小智" },
-  ["xiaozhi-service"] = { ["zh-CN"]="小智服务", en="Xiaozhi Service", ja="Xiaozhi サービス", ["zh-TW"]="小智服務" },
-  plane = { ["zh-CN"]="飞机大战", en="Plane", ja="飛行機", ["zh-TW"]="飛機大戰" },
-}
-
 local APP_INFO_CACHE = {}
 
 local function app_info_names(id)
@@ -316,10 +290,7 @@ local function localized_app_name(item)
   for _, key in ipairs(keys) do
     if info[key] and info[key] ~= "" then return info[key] end
   end
-  local known = APP_NAMES[id]
-  if known and known[LANGUAGE] then return known[LANGUAGE] end
-  if known and (LANGUAGE == "de" or LANGUAGE == "ja") and known.en then return known.en end
-  local raw = text_or(item.name, id)
+  local raw = text_or(info.name, text_or(item.name, id))
   -- 英文模式绝不把未本地化的 CJK 名称直接显示到桌面。
   if (LANGUAGE == "en" or LANGUAGE == "de" or LANGUAGE == "ja") and raw:find("[\128-\255]") then return id ~= "" and id or "App" end
   return raw
@@ -459,6 +430,7 @@ end
 local function has_display_icon(item)
   local app_id = text_or(item and item.id, "")
   if app_id == "" then return false end
+  if STATE.icon_sizes[app_id] then return true end
   local size = read_png_size("/sd/apps/" .. app_id .. "/main.png")
   if not size then return false end
   STATE.icon_sizes[app_id] = size
@@ -762,24 +734,48 @@ local function app_list_signature(list)
   return table.concat(ids, "\n")
 end
 
+-- Validate only the next visible slot. Removing an invalid icon before
+-- the center shifts its array index, but must not change the selection.
+local function prepare_neighbor(dir)
+  local apps = STATE.apps
+  while #apps > 1 do
+    local index = (STATE.index - 1 + dir) % #apps + 1
+    if has_display_icon(apps[index]) then return end
+    table.remove(apps, index)
+    if index < STATE.index then STATE.index = STATE.index - 1 end
+  end
+end
+
 local function load_apps(list, select_id)
   STATE.icon_sizes = {}
-  list = type(list) == "table" and list or (app.list() or {})
+  list = type(list) == "table" and list or (app.list({icons=false}) or {})
   STATE.app_list_signature = app_list_signature(list)
-  local visible = {}
-  for _, item in ipairs(list) do
-    if has_display_icon(item) then
-      visible[#visible + 1] = item
+  STATE.apps = list
+  -- A requested app may be absent or have no usable icon.
+  local selected
+  if select_id then
+    for i, item in ipairs(list) do
+      if item.id == select_id and has_display_icon(item) then
+        selected = i
+        break
+      end
     end
   end
-  STATE.apps = visible
-  for i, item in ipairs(visible) do
-    if item.id == select_id then
-      STATE.index = i
-      break
+  if selected then
+    STATE.index = selected
+  else
+    local i = 1
+    while i <= STATE.index and i <= #list do
+      if has_display_icon(list[i]) then
+        i = i + 1
+      else
+        table.remove(list, i)
+      end
     end
+    clamp_index()
   end
-  clamp_index()
+  prepare_neighbor(-1)
+  prepare_neighbor(1)
   render_initial()
   show_initial_labels()
 end
@@ -794,7 +790,7 @@ local function start_app_list_watch()
     if STATE.animating then
       return
     end
-    local ok, list = pcall(function() return app.list() end)
+    local ok, list = pcall(function() return app.list({icons=false}) end)
     if ok and type(list) == "table"
       and app_list_signature(list) ~= STATE.app_list_signature then
       load_apps(list)
@@ -827,11 +823,22 @@ local function move(delta)
   if #STATE.apps < 2 then
     render_initial()
   else
+    prepare_neighbor(delta)
     start_slide(delta)
   end
 end
 
 local launch_item
+
+local selection_key = "launcher.selected"
+local selection_file = "/sd/apps/.launcher-selected"
+local use_ram = ram and ram.get and ram.set
+local selected_id
+if use_ram then
+  selected_id = ram.get(selection_key)
+elseif file and file.getcontents then
+  selected_id = file.getcontents(selection_file)
+end
 
 local function launch_current()
   local item = current_item()
@@ -856,6 +863,13 @@ launch_item = function(item)
     stop_timer("ap_policy_timer")
   end
 
+  if item.id ~= selected_id then
+    if use_ram then
+      ram.set(selection_key, item.id)
+    elseif file and file.putcontents then
+      file.putcontents(selection_file, item.id)
+    end
+  end
   local ok, err = app.launch(item.id)
   if not ok then
     print("launch failed:", text_or(err, "unknown"))
@@ -875,11 +889,12 @@ local function boot_millis()
 end
 
 local function autostart_marker_exists()
+  if use_ram then return selected_id ~= nil end
   return path_exists(AUTOSTART_MARK_PATH)
 end
 
 local function mark_autostart_fired()
-  if not file or not file.open then
+  if use_ram or not file or not file.open then
     return
   end
   local fd = file.open(AUTOSTART_MARK_PATH, "w")
@@ -913,7 +928,7 @@ end
 local function find_autostart_app()
   local list = {}
   if app and app.list then
-    list = app.list() or {}
+    list = app.list({icons=false}) or {}
   else
     list = STATE.apps
   end
@@ -1001,8 +1016,7 @@ local function build_ui()
 end
 
 build_ui()
--- Show the autostart app instead of the first one while autostart is pending.
-load_apps(nil, should_autostart() and AUTOSTART_APP_ID or nil)
+load_apps(nil, should_autostart() and AUTOSTART_APP_ID or selected_id)
 start_app_list_watch()
 apply_timezone()
 sync_ntp_once()
@@ -1039,6 +1053,12 @@ key.on(key.RIGHT, function(evt_type, ts_ms)
     end
   elseif evt_type == key.LONG_END then
     STATE.repeat_right = 0
+  end
+end)
+
+key.on(key.HOME, function(evt_type)
+  if evt_type == key.SHORT then
+    launch_current()
   end
 end)
 
@@ -1088,6 +1108,5 @@ if controller and controller.state and tmr and tmr.create then
   end)
 end
 
--- Register the global display wake callbacks after Launcher key handlers so
--- scheduled screen-off can always be woken while the desktop is active.
+-- Keep an existing service alive so alarm and sleep state survive app switches.
 start_display_schedule_service()

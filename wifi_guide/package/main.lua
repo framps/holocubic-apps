@@ -4,7 +4,8 @@ local SETTINGS_PATH = "/sd/apps/settings.json"
 local SETUP_SSID = "--"
 local SETUP_PORTAL = "192.168.18.1"
 local DEVICE_HOST = "clocteck-cubic.local"
-local FONT_DIR = "/sd/apps/wifi_guide/font"
+local APP_DIR = app.current().entry:match("^(.*/)[^/]+$")
+local FONT_DIR = APP_DIR .. "font"
 
 local root = lv_scr_act()
 lv_obj_clean(root)
@@ -20,13 +21,13 @@ local STATE = {
   rssi_requesting = false,
   rssi_poll_tick = 0,
   uart_ready = false,
-  uart_busy = false,
+  pending = nil,
   uart_wifi_wait = false,
   uart_wifi_wait_ticks = 0,
-  uart_session_active = false,
+  setup_active = false,
   uart_scan_timer = nil,
   uart_connection_timer = nil,
-  uart_waiting_id = nil,
+  waiting = nil,
   uart_target_ssid = nil,
   uart_connection_seen = false,
   uart_connection_command_sent = false,
@@ -67,26 +68,25 @@ end
 register_uart_callback()
 
 local FONT_TITLE = LV_FONT_MONTSERRAT_20
-local FONT_BODY = LV_FONT_MONTSERRAT_14 or LV_FONT_MONTSERRAT_16
-local FONT_SMALL = LV_FONT_MONTSERRAT_12 or LV_FONT_MONTSERRAT_14
+local ssid_font
+local FONT_SMALL = LV_FONT_MONTSERRAT_12
 
 local TEXT = {
   en = {
-    waiting_eyebrow = "WAITING FOR NETWORK",
-    waiting_title = "WiFi setup",
-    waiting_desc = "Connect to the device AP, then scan to set up WiFi.",
-    hotspot = "AP",
+    enter_hint = "Open app: Tap HOME or tilt back for 1s.",
+    exit_hint = "Exit app: Press or hold HOME.",
+    waiting_title = "Waiting for network",
+    hotspot = "WiFi name",
+    ip_hint = "On the same WiFi, open the IP in a browser.",
     portal = "SETUP IP",
     step1 = "Join the AP shown above.",
-    step2 = "Scan the QR code or open\nthe setup IP.",
+    step2 = "Use your browser to scan\nthe QR code or enter the\nIP address above.",
     scan_setup = "Scan to set up",
-    ready_eyebrow = "NETWORK READY",
-    ready_title = "Setup complete",
-    ready_desc = "Open device controls using the address or QR code.",
+    ready_title = "Network connected",
     wifi = "WIFI",
-    signal = "SIGNAL",
+    signal = "Signal",
     ip = "IP",
-    domain = "DOMAIN",
+    domain = "Domain",
     scan_control = "Open controls",
     qr_fallback = "Open the address below",
     unknown_wifi = "Connected WiFi",
@@ -102,17 +102,16 @@ local TEXT = {
     serial_disconnected = "Not connected",
   },
   zh = {
-    waiting_eyebrow = "等待网络连接",
-    waiting_title = "等待配网",
-    waiting_desc = "连接设备热点，扫码完成 WiFi 设置。",
-    hotspot = "AP",
+    enter_hint = "进入应用：短按 HOME 键或向后摇晃 1 秒。",
+    exit_hint = "退出应用：短按或长按 HOME 键。",
+    waiting_title = "等待网络连接",
+    hotspot = "WiFi 名称",
+    ip_hint = "同 WiFi 下用浏览器输入 IP 可以打开控制页面。",
     portal = "配网地址",
     step1 = "连接上方设备热点",
-    step2 = "扫描二维码，或打开\n配网地址",
+    step2 = "用浏览器扫描二维码，\n或在浏览器中输入\n上方 IP 地址进入。",
     scan_setup = "扫码配网",
-    ready_eyebrow = "网络已连接",
-    ready_title = "配网成功",
-    ready_desc = "使用下方地址或二维码打开控制页面。",
+    ready_title = "网络已连接",
     wifi = "WiFi",
     signal = "信号",
     ip = "IP",
@@ -189,7 +188,11 @@ local function json_decode(raw)
   return type(value) == "table" and value or nil
 end
 
-local function uart_send(payload)
+-- Each asynchronous operation retains its own transport and token, independent of the visible screen.
+local function reply(request, payload)
+  if STATE.closed then return end
+  payload.id = request.id
+  if request.client then return request.client:send(payload) end
   if not uart or not uart.write then return false end
   local raw = json_encode(payload)
   local ok = pcall(function() uart.write(0, UART_PREFIX .. raw .. "\n") end)
@@ -307,13 +310,24 @@ end
 
 local function init_fonts()
   FONT_TITLE = LV_FONT_MONTSERRAT_20
-  FONT_BODY = LV_FONT_MONTSERRAT_14 or LV_FONT_MONTSERRAT_16
-  FONT_SMALL = LV_FONT_MONTSERRAT_12 or LV_FONT_MONTSERRAT_14
+  FONT_SMALL = LV_FONT_MONTSERRAT_12
+  ssid_font = nil
   if STATE.language == "zh" then
     FONT_TITLE = load_font(FONT_DIR .. "/18chinese.bin", FONT_TITLE)
-    FONT_BODY = load_font(FONT_DIR .. "/msyh_cn_13.bin", FONT_BODY)
-    FONT_SMALL = FONT_BODY
+    FONT_SMALL = load_font(FONT_DIR .. "/ui_cn_13.bin", FONT_SMALL)
   end
+end
+
+-- Only a network name can contain characters outside the fixed UI subset.
+local function set_network_text(label, value, ssid, default_font)
+  if not label then return end
+  if ssid and ssid ~= TEXT[STATE.language].unknown_wifi and ssid:find("[\128-\255]") then
+    ssid_font = ssid_font or load_font(FONT_DIR .. "/msyh_cn_13.bin", FONT_SMALL)
+    lv_obj_set_style_text_font(label, ssid_font, LV_PART_MAIN)
+  elseif ssid_font then
+    lv_obj_set_style_text_font(label, default_font or FONT_SMALL, LV_PART_MAIN)
+  end
+  safe_set_text(label, value)
 end
 
 local function looks_like_ip(ip)
@@ -634,11 +648,7 @@ local function update_ap_identity(wifi_state)
   end
   if type(ssid) == "string" and ssid ~= "" then
     SETUP_SSID = ssid
-    safe_set_text(UI.setup.hotspot, ssid)
-    if UI.setup.hotspot then
-      local font = ssid:find("[\128-\255]") and FONT_BODY or (LV_FONT_MONTSERRAT_12)
-      pcall(function() lv_obj_set_style_text_font(UI.setup.hotspot, font, LV_PART_MAIN or 0) end)
-    end
+    set_network_text(UI.setup.hotspot, ssid, ssid, LV_FONT_MONTSERRAT_12)
   end
 end
 
@@ -693,8 +703,10 @@ local function normalize_scan_list(doc)
   for _, record in ipairs(scans) do
     if type(record) == "table" then
       local ssid = text_or(record.ssid, "")
-      if ssid ~= "" then
+      local channel = tonumber(record.channel)
+      if ssid ~= "" and (not channel or channel <= 14) then
         result[#result + 1] = {
+          channel = channel,
           ssid = ssid,
           rssi = tonumber(record.rssi) or -127,
           auth = tonumber(record.auth) or 0,
@@ -709,32 +721,36 @@ end
 
 local uart_scan_poll
 
-uart_scan_poll = function(id, attempt)
+uart_scan_poll = function(request, attempt)
+  if STATE.pending ~= request then return end
   if not http or not http.get then
-    STATE.uart_busy = false
-    uart_send({ id = id, status = "error", message = "wifi state API unavailable" })
+    STATE.pending = nil
+    reply(request, {status = "error", message = "wifi state API unavailable" })
     return
   end
   local ok = pcall(function()
     http.get(system_api_base() .. "/api/system/state", { timeout = 8000 }, function(code, body)
+      if STATE.pending ~= request then return end
       if not http_success(code) or type(body) ~= "string" then
-        STATE.uart_busy = false
-        uart_send({ id = id, status = "error", message = "wifi scan state failed", code = tonumber(code) or 0 })
+        STATE.pending = nil
+        reply(request, {status = "error", message = "wifi scan state failed", code = tonumber(code) or 0 })
         return
       end
       local doc = json_decode(body)
       local wifi_state = doc and doc.wifi or {}
       if wifi_state.scan_running and (attempt or 0) < 10 and tmr and tmr.create then
-        local timer = tmr.create()
-        timer:alarm(700, tmr.ALARM_SINGLE, function() uart_scan_poll(id, (attempt or 0) + 1) end)
+        STATE.uart_scan_timer = tmr.create()
+        STATE.uart_scan_timer:alarm(700, tmr.ALARM_SINGLE, function()
+          STATE.uart_scan_timer = nil
+          uart_scan_poll(request, (attempt or 0) + 1)
+        end)
         return
       end
-      STATE.uart_busy = false
+      STATE.pending = nil
       if wifi_state.scan_running then
-        uart_send({ id = id, status = "error", message = "wifi scan timeout" })
+        reply(request, {status = "error", message = "wifi scan timeout" })
       else
-        uart_send({
-          id = id,
+        reply(request, {
           status = "scan_result",
           current_ssid = text_or(wifi_state.sta_ssid, ""),
           networks = normalize_scan_list(doc),
@@ -743,86 +759,88 @@ uart_scan_poll = function(id, attempt)
     end)
   end)
   if not ok then
-    STATE.uart_busy = false
-    uart_send({ id = id, status = "error", message = "wifi state request failed" })
+    STATE.pending = nil
+    reply(request, {status = "error", message = "wifi state request failed" })
   end
 end
 
-local function uart_scan_http(id)
-  if STATE.uart_busy then
-    uart_send({ id = id, status = "busy" })
+local function uart_scan_http(request)
+  if STATE.pending then
+    reply(request, {status = "busy" })
     return
   end
   if not http or not http.post then
-    uart_send({ id = id, status = "error", message = "wifi scan API unavailable" })
+    reply(request, {status = "error", message = "wifi scan API unavailable" })
     return
   end
-  STATE.uart_busy = true
+  STATE.pending = request
   local ok = pcall(function()
     http.post(system_api_base() .. "/api/system/wifi/scan", {
       headers = { ["Content-Type"] = "application/json" },
       timeout = 10000,
     }, "{}", function(code)
+      if STATE.pending ~= request then return end
       if not http_success(code) then
-        STATE.uart_busy = false
-        uart_send({ id = id, status = "error", message = "wifi scan failed", code = tonumber(code) or 0 })
+        STATE.pending = nil
+        reply(request, {status = "error", message = "wifi scan failed", code = tonumber(code) or 0 })
         return
       end
-      uart_scan_poll(id, 0)
+      uart_scan_poll(request, 0)
     end)
   end)
   if not ok then
-    STATE.uart_busy = false
-    uart_send({ id = id, status = "error", message = "wifi scan request failed" })
+    STATE.pending = nil
+    reply(request, {status = "error", message = "wifi scan request failed" })
   end
 end
 
-local function uart_provision_http(id, ssid, password)
+local function uart_provision_http(request, ssid, password)
   ssid = text_or(ssid, "")
   password = text_or(password, "")
   if ssid == "" or #ssid > 64 or #password > 128 or ssid:find("[\r\n]") or password:find("[\r\n]") then
-    uart_send({ id = id, status = "error", message = "invalid wifi credentials" })
+    reply(request, {status = "error", message = "invalid wifi credentials" })
     return
   end
-  if STATE.uart_busy then
-    uart_send({ id = id, status = "busy" })
+  if STATE.pending then
+    reply(request, {status = "busy" })
     return
   end
   if not http or not http.post then
-    uart_send({ id = id, status = "error", message = "wifi connect API unavailable" })
+    reply(request, {status = "error", message = "wifi connect API unavailable" })
     return
   end
-  STATE.uart_busy = true
+  STATE.pending = request
   local body = json_encode({ ssid = ssid, pwd = password })
   local ok = pcall(function()
     http.post(system_api_base() .. "/api/system/wifi/connect", {
       headers = { ["Content-Type"] = "application/json" },
       timeout = 10000,
     }, body, function(code)
-      STATE.uart_busy = false
+      if STATE.pending ~= request then return end
       if http_success(code) then
-        STATE.uart_waiting_id = id
+        STATE.waiting = request
         STATE.uart_wifi_wait = true
         STATE.uart_wifi_wait_ticks = 0
-        STATE.uart_wifi_id = id
+        STATE.uart_wifi_id = request
         STATE.uart_target_ssid = ssid
         STATE.uart_connection_seen = true
         STATE.uart_connection_command_sent = true
-        uart_send({ id = id, status = "connecting", app = "wifi_guide", ssid = ssid })
+        reply(request, {status = "connecting", app = "wifi_guide", ssid = ssid })
       else
-        uart_send({ id = id, status = "error", message = "wifi connect request failed", code = tonumber(code) or 0 })
+        STATE.pending = nil
+        reply(request, {status = "error", message = "wifi connect request failed", code = tonumber(code) or 0 })
       end
     end)
   end)
   if not ok then
-    STATE.uart_busy = false
-    uart_send({ id = id, status = "error", message = "wifi connect request failed" })
+    STATE.pending = nil
+    reply(request, {status = "error", message = "wifi connect request failed" })
   end
 end
 
-local function set_serial_status(value, color)
+local function set_serial_status(value, color, ssid)
   if not UI.serial or not UI.serial.status then return end
-  safe_set_text(UI.serial.status, value)
+  set_network_text(UI.serial.status, value, ssid)
   pcall(function() lv_obj_set_style_text_color(UI.serial.status, color or 0x67E8F9, LV_PART_MAIN) end)
 end
 
@@ -830,19 +848,21 @@ local function normalize_native_scans(scans)
   local seen = {}
   local result = {}
   if type(scans) ~= "table" then return result end
-  local function add(ssid, rssi, auth)
+  local function add(ssid, rssi, auth, channel)
+    channel = tonumber(channel)
+    if channel and channel > 14 then return end
     ssid = text_or(ssid, "")
     rssi = tonumber(rssi) or -127
     if ssid == "" then return end
     local old = seen[ssid]
     if not old or rssi > old.rssi then
-      seen[ssid] = { ssid = ssid, rssi = rssi, auth = tonumber(auth) or 0 }
+      seen[ssid] = { ssid = ssid, rssi = rssi, auth = tonumber(auth) or 0, channel = channel }
     end
   end
   for key, record in pairs(scans) do
     if type(record) == "table" then
       add(record.ssid or record.SSID or (type(key) == "string" and key or ""),
-        record.rssi or record.RSSI, record.auth or record.authmode or record.encryption)
+        record.rssi or record.RSSI, record.auth or record.authmode or record.encryption, record.channel)
     elseif type(key) == "string" then
       local auth, rssi = tostring(record):match("^%s*(-?%d+)%s*,%s*(-?%d+)")
       add(key, rssi, auth)
@@ -854,33 +874,33 @@ local function normalize_native_scans(scans)
   return result
 end
 
-local function finish_uart_scan(id, networks)
+local function finish_uart_scan(request, networks)
   if STATE.uart_scan_timer then
     pcall(function() STATE.uart_scan_timer:unregister() end)
     STATE.uart_scan_timer = nil
   end
-  if STATE.uart_scan_format == "items" then
-    uart_send({ id = id, status = "scan_begin", count = #networks })
+  if request.scan_format == "items" then
+    reply(request, {status = "scan_begin", count = #networks })
     local index = 0
     STATE.uart_scan_timer = tmr.create()
     STATE.uart_scan_timer:alarm(60, tmr.ALARM_AUTO, function(self)
+      if STATE.pending ~= request then self:unregister(); return end
       index = index + 1
       if index <= #networks then
-        uart_send({ id = id, status = "scan_item", index = index, network = networks[index] })
+        reply(request, {status = "scan_item", index = index, network = networks[index] })
       else
         self:unregister()
         STATE.uart_scan_timer = nil
-        STATE.uart_busy = false
-        uart_send({ id = id, status = "scan_result", chunked = true, count = #networks })
+        STATE.pending = nil
+        reply(request, {status = "scan_result", chunked = true, count = #networks })
         set_serial_status((STATE.language == "zh" and "已扫描到 " or "WiFi found: ") .. tostring(#networks), 0x34D399)
       end
     end)
     return
   end
-  STATE.uart_busy = false
+  STATE.pending = nil
   set_serial_status((STATE.language == "zh" and "已扫描到 " or "WiFi found: ") .. tostring(#networks), 0x34D399)
-  uart_send({
-    id = id,
+  reply(request, {
     status = "scan_result",
     app = "wifi_guide",
     current_ssid = wifi_name(),
@@ -888,32 +908,32 @@ local function finish_uart_scan(id, networks)
   })
 end
 
-local function uart_scan(id)
-  if STATE.uart_busy then uart_send({ id = id, status = "busy" }); return end
-  STATE.uart_busy = true
+local function uart_scan(request)
+  if STATE.pending then reply(request, {status = "busy" }); return end
+  STATE.pending = request
   set_serial_status(STATE.language == "zh" and "正在扫描 WiFi..." or "Scanning WiFi...", 0xFBBF24)
 
   if wifi and wifi.sta and wifi.sta.scan then
     local started = pcall(function()
       wifi.sta.scan({ hidden = 1, channel = 0 }, function(err, scans)
-        if not STATE.uart_busy then return end
+        if STATE.pending ~= request then return end
         if type(err) == "table" and scans == nil then scans = err; err = nil end
         if err ~= nil then
-          STATE.uart_busy = false
-          uart_scan_http(id)
+          STATE.pending = nil
+          uart_scan_http(request)
           return
         end
-        finish_uart_scan(id, normalize_native_scans(scans))
+        finish_uart_scan(request, normalize_native_scans(scans))
       end)
     end)
     if started then
-      if tmr and tmr.create then
+      if STATE.pending == request and not STATE.uart_scan_timer and tmr and tmr.create then
         STATE.uart_scan_timer = tmr.create()
         STATE.uart_scan_timer:alarm(12000, tmr.ALARM_SINGLE, function()
           STATE.uart_scan_timer = nil
-          if STATE.uart_busy then
-            STATE.uart_busy = false
-            uart_scan_http(id)
+          if STATE.pending == request then
+            STATE.pending = nil
+            uart_scan_http(request)
           end
         end)
       end
@@ -924,14 +944,14 @@ local function uart_scan(id)
   if wifi and wifi.sta and wifi.sta.getap then
     local started = pcall(function()
       wifi.sta.getap(function(scans)
-        if STATE.uart_busy then finish_uart_scan(id, normalize_native_scans(scans)) end
+        if STATE.pending == request then finish_uart_scan(request, normalize_native_scans(scans)) end
       end)
     end)
     if started then return end
   end
 
-  STATE.uart_busy = false
-  uart_scan_http(id)
+  STATE.pending = nil
+  uart_scan_http(request)
 end
 
 local DISCONNECT_REASONS = {
@@ -957,8 +977,8 @@ local function clear_uart_connection()
     pcall(function() STATE.uart_connection_timer:unregister() end)
     STATE.uart_connection_timer = nil
   end
-  STATE.uart_busy = false
-  STATE.uart_waiting_id = nil
+  STATE.pending = nil
+  STATE.waiting = nil
   STATE.uart_wifi_id = nil
   STATE.uart_wifi_wait = false
   STATE.uart_wifi_wait_ticks = 0
@@ -968,23 +988,23 @@ local function clear_uart_connection()
 end
 
 local function uart_connection_success(ip)
-  if not STATE.uart_waiting_id or not looks_like_ip(ip) then return end
-  local id = STATE.uart_waiting_id
+  if not STATE.waiting or not looks_like_ip(ip) then return end
+  local request = STATE.waiting
   local ssid = text_or(STATE.uart_target_ssid, "")
-  uart_send({ id = id, status = "success", app = "wifi_guide", ip = ip, ssid = ssid })
+  reply(request, {status = "success", app = "wifi_guide", ip = ip, ssid = ssid })
   set_serial_status(STATE.language == "zh" and "配网成功" or "WiFi connected", 0x34D399)
-  STATE.uart_session_active = false
+  STATE.setup_active = false
+  STATE.mobile = nil
   clear_uart_connection()
 end
 
 local function uart_connection_failed(message, reason)
-  if not STATE.uart_waiting_id then return end
-  local id = STATE.uart_waiting_id
+  if not STATE.waiting then return end
+  local request = STATE.waiting
   local ssid = text_or(STATE.uart_target_ssid, "")
   local password_error = PASSWORD_ERROR_REASONS[tonumber(reason)] == true
   local response_message = password_error and "wifi password incorrect" or text_or(message, "wifi connect failed")
-  uart_send({
-    id = id,
+  reply(request, {
     status = "error",
     app = "wifi_guide",
     message = response_message,
@@ -1002,7 +1022,7 @@ local function register_wifi_events()
   if not wifi or not wifi.sta or not wifi.sta.on then return false end
   local ok = pcall(function()
     wifi.sta.on("connected", function(_, info)
-      if not STATE.uart_waiting_id or not STATE.uart_connection_command_sent then return end
+      if not STATE.waiting or not STATE.uart_connection_command_sent then return end
       local ssid = type(info) == "table" and text_or(info.ssid, "") or ""
       if ssid == "" or ssid == text_or(STATE.uart_target_ssid, "") then
         STATE.uart_connection_seen = true
@@ -1010,12 +1030,12 @@ local function register_wifi_events()
       end
     end)
     wifi.sta.on("got_ip", function(_, info)
-      if not STATE.uart_waiting_id or not STATE.uart_connection_command_sent then return end
+      if not STATE.waiting or not STATE.uart_connection_command_sent then return end
       local ip = type(info) == "table" and text_or(info.ip, "") or wifi_ip()
       uart_connection_success(ip)
     end)
     wifi.sta.on("disconnected", function(_, info)
-      if not STATE.uart_waiting_id or not STATE.uart_connection_command_sent then return end
+      if not STATE.waiting or not STATE.uart_connection_command_sent then return end
       STATE.uart_connection_seen = true
       local ssid = type(info) == "table" and text_or(info.ssid, "") or ""
       if ssid ~= "" and ssid ~= text_or(STATE.uart_target_ssid, "") then return end
@@ -1028,31 +1048,35 @@ local function register_wifi_events()
   return ok
 end
 
-local function uart_provision(id, ssid, password)
+local function uart_provision(request, ssid, password)
+  if request.client and not request.client:secure() then
+    reply(request, {status = "pair_required"})
+    return
+  end
   ssid = text_or(ssid, "")
   password = text_or(password, "")
   if ssid == "" or #ssid > 64 or #password > 128 or ssid:find("[\r\n]") or password:find("[\r\n]") then
-    uart_send({ id = id, status = "error", message = "invalid wifi credentials" })
+    reply(request, {status = "error", message = "invalid wifi credentials" })
     return
   end
-  if STATE.uart_busy then uart_send({ id = id, status = "busy" }); return end
+  if STATE.pending then reply(request, {status = "busy" }); return end
 
   if not (wifi and wifi.stop and wifi.start and wifi.mode and wifi.STATION
       and wifi.sta and wifi.sta.config and wifi.sta.connect) then
-    uart_provision_http(id, ssid, password)
+    uart_provision_http(request, ssid, password)
     return
   end
 
-  STATE.uart_busy = true
-  STATE.uart_waiting_id = id
-  STATE.uart_wifi_id = id
+  STATE.pending = request
+  STATE.waiting = request
+  STATE.uart_wifi_id = request
   STATE.uart_wifi_wait = true
   STATE.uart_wifi_wait_ticks = 0
   STATE.uart_target_ssid = ssid
   STATE.uart_connection_seen = false
   STATE.uart_connection_command_sent = false
   register_wifi_events()
-  set_serial_status((STATE.language == "zh" and "正在连接 " or "Connecting to ") .. ssid .. "...", 0xFBBF24)
+  set_serial_status((STATE.language == "zh" and "正在连接 " or "Connecting to ") .. ssid .. "...", 0xFBBF24, ssid)
 
   local function reset_station()
     return pcall(function()
@@ -1078,7 +1102,11 @@ local function uart_provision(id, ssid, password)
   local reset_cycle = 1
   local function connect_now()
     STATE.uart_connection_timer = nil
-    if STATE.uart_waiting_id ~= id then return end
+    if STATE.waiting ~= request then return end
+    if request.client and not request.client:secure() then
+      clear_uart_connection()
+      return
+    end
     connect_attempt = connect_attempt + 1
     STATE.uart_connection_command_sent = true
     local ok_connect, connect_error = pcall(function() wifi.sta.connect() end)
@@ -1104,7 +1132,7 @@ local function uart_provision(id, ssid, password)
       uart_connection_failed("native wifi connect failed: " .. tostring(connect_error or "unknown"))
       return
     end
-    uart_send({ id = id, status = "connecting", app = "wifi_guide", ssid = ssid })
+    reply(request, {status = "connecting", app = "wifi_guide", ssid = ssid })
   end
 
   if tmr and tmr.create then
@@ -1115,30 +1143,43 @@ local function uart_provision(id, ssid, password)
   end
 end
 
+local function handle_command(command, client)
+  if STATE.closed then return end
+  local request = {id = text_or(command.id, ""), client = client}
+  local cmd = command.cmd
+  if STATE.pending and (STATE.pending.client ~= client or cmd == "scan" or cmd == "provision") then
+    reply(request, {status = "busy"})
+    return
+  end
+  if cmd == "hello" or cmd == "scan" or cmd == "provision" then
+    STATE.setup_active, STATE.mobile = true, client
+    if show_serial then show_serial() end
+  end
+  if cmd == "hello" then
+    if client then client.ready = true end
+    reply(request, {status = "ready", app = "wifi_guide",
+      encrypted = client and true or nil, device = client and client.name})
+  elseif cmd == "scan" then
+    if not client then request.scan_format = command.scan_format end
+    uart_scan(request)
+  elseif cmd == "provision" then
+    uart_provision(request, command.ssid, command.pwd)
+  elseif cmd == "status" then
+    if client and STATE.waiting then
+      reply(request, {status = "connecting", ssid = STATE.uart_target_ssid})
+    else
+      local connected, ip = wifi_connected()
+      reply(request, {status = connected and "success" or "idle", ip = ip, ssid = wifi_name()})
+    end
+  else
+    reply(request, {status = "error", message = "unknown command"})
+  end
+end
+
 local function handle_uart_line(data)
   local line = tostring(data or ""):gsub("[\r\n]+$", "")
   if line:sub(1, #UART_PREFIX) ~= UART_PREFIX then return end
-  local command = json_decode(line:sub(#UART_PREFIX + 1)) or {}
-  local id = text_or(command.id, "")
-  if command.cmd == "hello" then
-    STATE.uart_session_active = true
-    if show_serial then show_serial() end
-    uart_send({ id = id, status = "ready", app = "wifi_guide" })
-  elseif command.cmd == "scan" then
-    STATE.uart_session_active = true
-    if show_serial then show_serial() end
-    STATE.uart_scan_format = command.scan_format
-    uart_scan(id)
-  elseif command.cmd == "provision" then
-    STATE.uart_session_active = true
-    if show_serial then show_serial() end
-    uart_provision(id, command.ssid, command.pwd)
-  elseif command.cmd == "status" then
-    local connected, ip = wifi_connected()
-    uart_send({ id = id, status = connected and "success" or "idle", ip = ip, ssid = wifi_name() })
-  else
-    uart_send({ id = id, status = "error", message = "unknown command" })
-  end
+  handle_command(json_decode(line:sub(#UART_PREFIX + 1)) or {})
 end
 
 UART_LINE_HANDLER = handle_uart_line
@@ -1160,19 +1201,15 @@ local function make_caption(parent, x, y, w, h, value)
   return label
 end
 
--- Shared 320x240 layout from the approved four HTML previews.
--- Chinese uses the bundled 13px font; give it explicit two-line areas.
 local function build_network_header(group, t, success)
+  local small = FONT_SMALL
   local accent = success and 0x8CF2C5 or 0x67E8F9
-  local small = STATE.language == "en" and LV_FONT_MONTSERRAT_10 or FONT_SMALL
-  group.dot = make_panel(root, 12, 15, 6, 6, accent, 255, 3, 0, 0, 0)
-  group.eyebrow = make_label(root, 24, 10, 282, 17, success and t.ready_eyebrow or t.waiting_eyebrow, accent, small)
-  group.title = make_label(root, 12, 29, 296, 26, success and t.ready_title or t.waiting_title, 0xF7FBFF, FONT_TITLE)
-  group.description = make_label(root, 12, 58, 296, 24, success and t.ready_desc or t.waiting_desc, 0xA3B4C2, small)
-  group.network = make_panel(root, 12, 86, 296, 30, 0x000000, 255, 0, 0, 0, 0)
-  group.network_line = make_panel(root, 12, 115, 296, 1, 0x263A46, 255, 0, 0, 0, 0)
-  group.card = make_panel(root, 12, 124, 180, 110, 0x000000, 255, 0, 0, 0, 0)
-  group.qr_card = make_panel(root, 202, 118, 106, 112, 0x000000, 255, 0, 0, 0, 0)
+  group.dot = make_panel(root, 12, 18, 8, 8, accent, 255, 4, 0, 0, 0)
+  group.title = make_label(root, 28, 10, 280, 26, success and t.ready_title or t.waiting_title, 0xF7FBFF, FONT_TITLE)
+  group.network = make_panel(root, 12, 42, 296, 23, 0x000000, 255, 0, 0, 0, 0)
+  group.network_line = make_panel(root, 12, 65, 296, 1, 0x263A46, 255, 0, 0, 0, 0)
+  group.card = make_panel(root, 12, success and 73 or 81, 180, 110, 0x000000, 255, 0, 0, 0, 0)
+  group.qr_card = make_panel(root, 202, success and 69 or 77, 106, 116, 0x000000, 255, 0, 0, 0, 0)
   return small
 end
 
@@ -1180,73 +1217,73 @@ local function build_setup_ui()
   update_ap_identity()
   local t = TEXT[STATE.language]
   local small = build_network_header(UI.setup, t, false)
-  UI.setup.hotspot_label = make_label(UI.setup.network, 0, 9, 22, 14, "AP", 0x91A8B8, LV_FONT_MONTSERRAT_10)
-  UI.setup.hotspot = make_label(UI.setup.network, 64, 7, 232, 18, SETUP_SSID, 0x67E8F9, LV_FONT_MONTSERRAT_12, LV_TEXT_ALIGN_LEFT)
+  local offset = STATE.language == "en" and 74 or 64
+  UI.setup.hotspot_label = make_label(UI.setup.network, 0, 3, offset, 18, t.hotspot, 0x91A8B8, small)
+  UI.setup.hotspot = make_label(UI.setup.network, offset, 3, 296 - offset, 18, SETUP_SSID, 0x67E8F9, LV_FONT_MONTSERRAT_12, LV_TEXT_ALIGN_LEFT)
   update_ap_identity()
-  UI.setup.portal_label = make_label(UI.setup.card, 0, 0, 64, 18, t.portal, 0x879EAF, small)
-  UI.setup.portal = make_label(UI.setup.card, 64, 0, 116, 18, SETUP_PORTAL, 0xE6F3FA, LV_FONT_MONTSERRAT_12, LV_TEXT_ALIGN_LEFT)
+  UI.setup.portal_label = make_label(UI.setup.card, 0, 28, 64, 18, t.portal, 0x879EAF, small)
+  UI.setup.portal = make_label(UI.setup.card, 64, 28, 116, 18, SETUP_PORTAL, 0xE6F3FA, LV_FONT_MONTSERRAT_12, LV_TEXT_ALIGN_LEFT)
   UI.setup.divider1 = make_panel(UI.setup.card, 0, 22, 180, 1, 0x23323E, 255, 0, 0, 0, 0)
-  UI.setup.step1_badge = make_panel(UI.setup.card, 0, 31, 15, 15, 0x103440, 255, 7, 0, 0, 0)
-  UI.setup.step1_number = make_label(UI.setup.step1_badge, 0, 1, 15, 14, "1", 0x67E8F9, LV_FONT_MONTSERRAT_10, LV_TEXT_ALIGN_CENTER)
-  UI.setup.step1 = make_label(UI.setup.card, 22, 30, 158, 22, t.step1, 0xB6C7D3, small)
-  UI.setup.step2_badge = make_panel(UI.setup.card, 0, 58, 15, 15, 0x103440, 255, 7, 0, 0, 0)
-  UI.setup.step2_number = make_label(UI.setup.step2_badge, 0, 1, 15, 14, "2", 0x67E8F9, LV_FONT_MONTSERRAT_10, LV_TEXT_ALIGN_CENTER)
-  UI.setup.step2 = make_label(UI.setup.card, 22, 57, 158, 40, t.step2, 0xB6C7D3, small)
+  UI.setup.step1_badge = make_panel(UI.setup.card, 0, 1, 15, 15, 0x103440, 255, 7, 0, 0, 0)
+  UI.setup.step1_number = make_label(UI.setup.step1_badge, 0, 1, 15, 14, "1", 0x67E8F9, LV_FONT_MONTSERRAT_12, LV_TEXT_ALIGN_CENTER)
+  UI.setup.step1 = make_label(UI.setup.card, 22, 0, 158, 22, t.step1, 0xB6C7D3, small)
+  UI.setup.step2_badge = make_panel(UI.setup.card, 0, 52, 15, 15, 0x103440, 255, 7, 0, 0, 0)
+  UI.setup.step2_number = make_label(UI.setup.step2_badge, 0, 1, 15, 14, "2", 0x67E8F9, LV_FONT_MONTSERRAT_12, LV_TEXT_ALIGN_CENTER)
+  UI.setup.step2 = make_label(UI.setup.card, 22, 51, 158, 59, t.step2, 0xB6C7D3, small)
   UI.setup.qr_frame, UI.setup.qr = make_qr(UI.setup.qr_card, 0, 0, 96, "http://" .. SETUP_PORTAL .. "/", t.qr_fallback)
-  UI.setup.qr_title = make_label(UI.setup.qr_card, 0, 99, 106, 16, t.scan_setup, 0xC2D6E3, small, LV_TEXT_ALIGN_LEFT)
+  UI.setup.qr_title = make_label(UI.setup.qr_card, 0, 99, 96, 16, t.scan_setup, 0xC2D6E3, small, LV_TEXT_ALIGN_CENTER)
 end
 
 local function build_success_ui()
   local t = TEXT[STATE.language]
   local small = build_network_header(UI.success, t, true)
-  UI.success.wifi_label = make_label(UI.success.network, 0, 7, 54, 18, t.wifi, 0x91A8B8, small)
-  UI.success.wifi = make_label(UI.success.network, 64, 7, 232, 18, t.unknown_wifi, 0x8CF2C5, FONT_SMALL, LV_TEXT_ALIGN_LEFT)
-  UI.success.signal_label = make_label(UI.success.card, 0, 0, 52, 18, t.signal, 0x879EAF, small)
-  UI.success.signal = make_label(UI.success.card, 102, 0, 78, 18, t.unknown_signal, 0x8CF2C5, LV_FONT_MONTSERRAT_12, LV_TEXT_ALIGN_LEFT)
+  UI.success.wifi_label = make_label(UI.success.network, 0, 3, 48, 18, t.wifi, 0x91A8B8, small)
+  UI.success.wifi = make_label(UI.success.network, 52, 3, 244, 18, t.unknown_wifi, 0x8CF2C5, FONT_SMALL, LV_TEXT_ALIGN_LEFT)
+  UI.success.signal_label = make_label(UI.success.card, 0, 8, 48, 18, t.signal, 0x879EAF, small)
+  UI.success.signal = make_label(UI.success.card, 92, 8, 88, 18, t.unknown_signal, 0x8CF2C5, LV_FONT_MONTSERRAT_12, LV_TEXT_ALIGN_LEFT)
   UI.success.signal_bars = {}
   local heights = { 4, 7, 10, 12 }
   for i = 1, 4 do
-    UI.success.signal_bars[i] = make_panel(UI.success.card, 60, 0, 5, 4, 0x48606E, 255, 2, 0, 0, 0)
-    lv_obj_set_pos(UI.success.signal_bars[i], 64 + (i - 1) * 8, 14 - heights[i])
-    lv_obj_set_size(UI.success.signal_bars[i], 5, heights[i])
+    UI.success.signal_bars[i] = make_panel(UI.success.card, 52 + (i - 1) * 8, 22 - heights[i], 5, heights[i], 0x48606E, 255, 2, 0, 0, 0)
   end
-  UI.success.ip_label = make_label(UI.success.card, 0, 28, 32, 18, t.ip, 0x879EAF, small)
-  UI.success.ip = make_label(UI.success.card, 64, 28, 116, 18, "--", 0xE6F3FA, LV_FONT_MONTSERRAT_12, LV_TEXT_ALIGN_LEFT)
-  UI.success.divider1 = make_panel(UI.success.card, 0, 52, 180, 1, 0x23323E, 255, 0, 0, 0, 0)
-  UI.success.domain_label = make_label(UI.success.card, 0, 59, 190, 18, t.domain, 0x879EAF, small)
-  UI.success.domain = make_label(UI.success.card, 0, 80, 190, 18, DEVICE_HOST, 0x8CF2C5, LV_FONT_MONTSERRAT_12, LV_TEXT_ALIGN_LEFT)
-  UI.success.qr_title = make_label(UI.success.qr_card, 0, 99, 96, 16, t.scan_control, 0xC2D6E3, small, LV_TEXT_ALIGN_CENTER)
+  UI.success.domain_label = make_label(UI.success.card, 0, 42, 52, 18, t.domain, 0x879EAF, small)
+  UI.success.domain = make_label(UI.success.card, 52, 42, 128, 18, DEVICE_HOST, 0x8CF2C5, LV_FONT_MONTSERRAT_12, LV_TEXT_ALIGN_LEFT)
+  UI.success.ip_label = make_label(UI.success.card, 0, 76, 48, 18, t.ip, 0x879EAF, small)
+  UI.success.ip = make_label(UI.success.card, 52, 76, 128, 18, "--", 0xE6F3FA, LV_FONT_MONTSERRAT_12, LV_TEXT_ALIGN_LEFT)
+  UI.success.ip_hint = make_label(root, 12, 183, 296, 18, t.ip_hint, 0xA3B4C2, small)
+  UI.success.qr_title = make_label(UI.success.qr_card, 0, 97, 96, 16, t.scan_control, 0xC2D6E3, small, LV_TEXT_ALIGN_CENTER)
 end
 
 local function build_serial_ui()
   local t = TEXT[STATE.language]
-  UI.serial.dot = make_panel(root, 14, 13, 8, 8, 0x22D3EE, 255, 4, 0, 0, 0)
-  UI.serial.eyebrow = make_label(root, 28, 10, 260, 14, t.serial_eyebrow, 0x67E8F9, FONT_SMALL)
-  UI.serial.title = make_label(root, 14, 31, 292, 28, t.serial_title, 0xF7FBFF, FONT_TITLE)
-  UI.serial.description = make_label(root, 14, 62, 292, 28, t.serial_desc, 0x9FB0BE, FONT_SMALL)
+  UI.serial.dot = make_panel(root, 14, 6, 8, 8, 0x22D3EE, 255, 4, 0, 0, 0)
+  UI.serial.eyebrow = make_label(root, 28, 3, 260, 14, t.serial_eyebrow, 0x67E8F9, FONT_SMALL)
+  UI.serial.title = make_label(root, 14, 19, 292, 28, t.serial_title, 0xF7FBFF, FONT_TITLE)
+  UI.serial.description = make_label(root, 14, 44, 292, 28, t.serial_desc, 0x9FB0BE, FONT_SMALL)
 
-  UI.serial.network_card = make_panel(root, 14, 95, 292, 50, 0x0A1922, 255, 10, 1, 0x2D4654, 150)
+  UI.serial.network_card = make_panel(root, 14, 72, 292, 50, 0x0A1922, 255, 10, 1, 0x2D4654, 150)
   UI.serial.wifi_label = make_label(UI.serial.network_card, 10, 5, 82, 16, t.serial_wifi, 0x718695, FONT_SMALL)
   UI.serial.wifi_value = make_label(UI.serial.network_card, 92, 5, 188, 16, t.serial_disconnected, 0x8CECF2, FONT_SMALL, LV_TEXT_ALIGN_RIGHT)
   UI.serial.network_divider = make_divider(UI.serial.network_card, 24, 272)
   UI.serial.ip_label = make_label(UI.serial.network_card, 10, 28, 82, 16, t.serial_ip, 0x718695, FONT_SMALL)
   UI.serial.ip_value = make_label(UI.serial.network_card, 92, 28, 188, 16, t.serial_disconnected, 0x67E8F9, FONT_SMALL, LV_TEXT_ALIGN_RIGHT)
 
-  UI.serial.card = make_panel(root, 14, 151, 292, 53, 0x101820, 255, 10, 1, 0x2D4654, 150)
+  UI.serial.card = make_panel(root, 14, 126, 292, 53, 0x101820, 255, 10, 1, 0x2D4654, 150)
   UI.serial.step1_badge = make_panel(UI.serial.card, 10, 6, 18, 18, 0x22D3EE, 34, 9, 0, 0, 0)
   UI.serial.step1_number = make_label(UI.serial.step1_badge, 0, 1, 18, 16, "1", 0x67E8F9, FONT_SMALL, LV_TEXT_ALIGN_CENTER)
   UI.serial.step1 = make_label(UI.serial.card, 38, 6, 242, 18, t.serial_step1, 0xE8F4FA, FONT_SMALL)
   UI.serial.step2_badge = make_panel(UI.serial.card, 10, 29, 18, 18, 0x22D3EE, 34, 9, 0, 0, 0)
   UI.serial.step2_number = make_label(UI.serial.step2_badge, 0, 1, 18, 16, "2", 0x67E8F9, FONT_SMALL, LV_TEXT_ALIGN_CENTER)
   UI.serial.step2 = make_label(UI.serial.card, 38, 29, 242, 18, t.serial_step2, 0xE8F4FA, FONT_SMALL)
-  UI.serial.status = make_label(root, 14, 214, 292, 18, t.serial_waiting, 0x34D399, FONT_SMALL, LV_TEXT_ALIGN_CENTER)
+  UI.serial.status = make_label(root, 14, 182, 292, 18, t.serial_waiting, 0x34D399, FONT_SMALL, LV_TEXT_ALIGN_CENTER)
 end
 
 local function update_serial_network_info()
   if not UI.serial then return end
   local connected, ip = wifi_connected()
   local disconnected = TEXT[STATE.language].serial_disconnected
-  safe_set_text(UI.serial.wifi_value, connected and wifi_name() or disconnected)
+  local ssid = connected and wifi_name() or nil
+  set_network_text(UI.serial.wifi_value, ssid or disconnected, ssid)
   safe_set_text(UI.serial.ip_value, connected and looks_like_ip(ip) and ip or disconnected)
 end
 
@@ -1256,6 +1293,11 @@ local function build_ui()
   build_setup_ui()
   build_success_ui()
   build_serial_ui()
+  local t = TEXT[STATE.language]
+  UI.enter_hint = make_label(root, 12, 202, 296, 18, t.enter_hint, 0xB6C7D3, FONT_SMALL)
+  UI.exit_hint = make_label(root, 12, 220, 296, 18, t.exit_hint, 0xB6C7D3, FONT_SMALL)
+  UI.ble_dot = make_panel(root, 299, 17, 10, 10, 0x318DFF, 255, 5, 0, 0, 0)
+  safe_set_hidden(UI.ble_dot, true)
 end
 
 local function show_setup()
@@ -1285,7 +1327,8 @@ local function show_success(ip)
   if looks_like_ip(ip) then STATE.last_ip = ip end
   local display_ip = looks_like_ip(STATE.last_ip) and STATE.last_ip or "--"
   safe_set_text(UI.success.ip, display_ip)
-  safe_set_text(UI.success.wifi, wifi_name())
+  local ssid = wifi_name()
+  set_network_text(UI.success.wifi, ssid, ssid)
   local db = wifi_rssi()
   update_success_signal(db)
   if looks_like_ip(display_ip) then rebuild_success_qr(display_ip) end
@@ -1296,23 +1339,33 @@ local function show_success(ip)
 end
 
 show_serial = function()
+  local t = TEXT[STATE.language]
+  local mobile = STATE.mobile
+  local zh = STATE.language == "zh"
+  lv_obj_set_style_text_font(UI.serial.title, mobile and LV_FONT_MONTSERRAT_20 or FONT_TITLE, LV_PART_MAIN)
+  lv_obj_set_style_text_font(UI.serial.eyebrow, mobile and LV_FONT_MONTSERRAT_12 or FONT_SMALL, LV_PART_MAIN)
+  safe_set_text(UI.serial.eyebrow, mobile and "HoloCubic App" or t.serial_eyebrow)
+  safe_set_text(UI.serial.title, mobile and "Bluetooth" or t.serial_title)
+  safe_set_text(UI.serial.description, mobile and (zh and "设备已连接，请在应用中选择 WiFi 并发送密码" or
+    "Phone connected. Choose WiFi in the app.") or t.serial_desc)
+  safe_set_text(UI.serial.step1, mobile and (zh and "连接成功" or "Phone connected") or t.serial_step1)
   STATE.screen = "serial"
   set_group_visible(UI.setup, false)
   set_group_visible(UI.success, false)
   set_group_visible(UI.serial, true)
   update_serial_network_info()
-  if not STATE.uart_busy then
-    set_serial_status(TEXT[STATE.language].serial_waiting, 0x34D399)
+  if not STATE.pending then
+    set_serial_status(mobile and (zh and "等待操作" or "Waiting for phone") or t.serial_waiting, 0x34D399)
   end
 end
 
 local function rebuild_for_language(language)
   STATE.language = language
-  release_fonts()
   lv_obj_clean(root)
+  release_fonts()
   init_fonts()
   build_ui()
-  if STATE.uart_session_active then
+  if STATE.setup_active then
     show_serial()
   elseif STATE.connected then
     show_success(STATE.last_ip)
@@ -1321,15 +1374,63 @@ local function rebuild_for_language(language)
   end
 end
 
+-- Keep both original instruction lines visible on the setup and success screens.
+local function render_ble()
+  local bt = STATE.ble
+  safe_set_hidden(UI.ble_dot, not (bt and (STATE.peer or bt.advertising())))
+end
+
+local function on_ble_change(peer, ended)
+  STATE.peer = peer
+  if ended and STATE.pending and STATE.pending.client == ended then
+    stop_timer("uart_scan_timer")
+    clear_uart_connection()
+  end
+  if ended and STATE.mobile == ended then
+    STATE.mobile, STATE.setup_active = nil, false
+  end
+  if not STATE.closed then render_ble() end
+end
+
+local leave_app
+local start_ble = ble and ble.gatts_register and safe_call(function()
+  return dofile(APP_DIR .. "ble_setup.lua").start
+end)
+
+local function try_ble()
+  if not start_ble then return end
+  if STATE.ble_retry then
+    STATE.ble_retry = STATE.ble_retry - 1
+    if STATE.ble_retry > 0 then return end
+    STATE.ble_retry = nil
+  end
+  local suffix = SETUP_SSID:match("(%x%x%x%x)$")
+  if not suffix then return end
+  local ok, bt, rc = pcall(start_ble, "HC-" .. suffix:upper(), json_decode, json_encode,
+    handle_command, on_ble_change, leave_app)
+  -- A Classic controller lease blocks BLE activation with MODULE_ERR_BAD_STATE.
+  -- Reuse the 1.2 s foreground poll. Do not reset the controller or stop HIDPad.
+  if ok and rc == -8 then
+    STATE.ble_retry = 3
+    return
+  end
+  start_ble = nil
+  if ok then STATE.ble = bt end
+end
+
 local function check_state()
+  if STATE.closed then return end
+  if app.exiting and app.exiting() then leave_app(); return end
+  try_ble()
   local language = selected_language()
   if language ~= STATE.language then rebuild_for_language(language) end
+  render_ble()
 
   local connected, ip = wifi_connected()
-  if STATE.uart_session_active then
+  if STATE.setup_active then
     update_serial_network_info()
     if STATE.screen ~= "serial" then show_serial() end
-    if STATE.uart_waiting_id then
+    if STATE.waiting then
       STATE.uart_wifi_wait_ticks = (STATE.uart_wifi_wait_ticks or 0) + 1
       if STATE.uart_wifi_wait_ticks >= 3 and STATE.uart_connection_command_sent
           and STATE.uart_connection_seen and connected and looks_like_ip(ip) then
@@ -1338,14 +1439,15 @@ local function check_state()
         uart_connection_failed("wifi connect timeout")
       end
     end
-    if STATE.uart_session_active then return end
+    if STATE.setup_active then return end
   end
 
   if connected then
     if not STATE.connected or STATE.screen ~= "success" or (looks_like_ip(ip) and ip ~= STATE.last_ip) then
       show_success(ip)
     else
-      safe_set_text(UI.success.wifi, wifi_name())
+      local ssid = wifi_name()
+      set_network_text(UI.success.wifi, ssid, ssid)
       local db = wifi_rssi()
       update_success_signal(db)
       request_system_rssi(false)
@@ -1358,7 +1460,15 @@ local function check_state()
   end
 end
 
-local function leave_app()
+local PAD_SOURCE = "ble-main"
+local PAD_SELECT, PAD_HOME = 4096, 32768
+
+leave_app = function()
+  if STATE.closed then return end
+  STATE.closed = true
+  if STATE.ble then STATE.ble.stop(); STATE.ble = nil end
+  STATE.pending, STATE.waiting = nil, nil
+  if controller and controller.on then controller.on(PAD_SOURCE, nil) end
   stop_timer("poll_timer")
   if STATE.uart_scan_timer then pcall(function() STATE.uart_scan_timer:unregister() end) end
   if STATE.uart_connection_timer then pcall(function() STATE.uart_connection_timer:unregister() end) end
@@ -1370,7 +1480,7 @@ local function leave_app()
   release_fonts()
   pcall(function() key.off() end)
   pcall(function() if uart and uart.on then uart.on("data") end end)
-  if app and app.exit then pcall(function() app.exit() end) end
+  if app and app.exit and not (app.exiting and app.exiting()) then pcall(function() app.exit() end) end
 end
 
 STATE.language = selected_language()
@@ -1385,6 +1495,12 @@ STATE.poll_timer:alarm(1200, tmr.ALARM_AUTO, check_state)
 key.on(key.HOME, function(event_type)
   if event_type == key.SHORT or event_type == key.START then leave_app() end
 end)
+
+if controller and controller.on then
+  controller.on(PAD_SOURCE, function(_, event)
+    if (event.pressed & (PAD_HOME | PAD_SELECT)) ~= 0 then leave_app() end
+  end)
+end
 
 -- Register before the first screen is presented, and show_setup() also
 -- re-registers it whenever the app returns to the waiting page.
